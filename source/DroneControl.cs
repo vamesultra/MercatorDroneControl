@@ -22,7 +22,7 @@ namespace DroneControl
     {
         public const string PluginGuid = "com.dronecontrol.nuclearoption";
         public const string PluginName = "Drone Control";
-        public const string PluginVersion = "1.0.4";
+        public const string PluginVersion = "1.0.8";
 
         internal static DroneControlPlugin Instance;
         internal static ManualLogSource Log;
@@ -35,6 +35,7 @@ namespace DroneControl
         internal ConfigEntry<float> OrbitRadius;
         internal ConfigEntry<float> MinHoldAltitudeAGL;
         internal ConfigEntry<float> OrbitBank;
+        internal ConfigEntry<bool> CarrierEvades;
         internal ConfigEntry<bool> ShowOverlay;
 
         // ---------- drone registry ----------
@@ -98,6 +99,8 @@ namespace DroneControl
                 "If you leave the carrier lower than this, its autopilot climbs to this height above the ground first.");
             OrbitBank = Config.Bind("Carrier autopilot", "Orbit bank angle (deg)", 25f,
                 "How steeply the carrier banks while circling (10-45). Lower = wider, gentler circle. The circle is always made big enough for this bank at the carrier's speed.");
+            CarrierEvades = Config.Bind("Carrier autopilot", "Evade missiles", true,
+                "While you fly a drone, the carrier notches incoming missiles (turns side-on to them) and fires flares / chaff, then returns to its orbit.");
             ShowOverlay = Config.Bind("Display", "Show on-screen status", true,
                 "Show a small status line and messages while using drone control.");
 
@@ -354,7 +357,7 @@ namespace DroneControl
                 if (carrierPilot != null)
                 {
                     if (holdState == null) holdState = new DroneOpsHoldState();
-                    holdState.Configure(OrbitRadius.Value, MinHoldAltitudeAGL.Value, OrbitBank.Value);
+                    holdState.Configure(OrbitRadius.Value, MinHoldAltitudeAGL.Value, OrbitBank.Value, CarrierEvades.Value);
                     carrierPilot.SwitchState(holdState);
                 }
                 SetStatusDisplayVisible(mothership, false);
@@ -789,10 +792,28 @@ namespace DroneControl
         private float configRadius = 3000f;
         private float minAgl = 300f;
         private float bankDeg = 25f;
+        private float bankAllowed = 35f;
+        public const float MaxOrbitRadius = 8000f;
+
+        // missile defence
+        private bool evadeMissiles = true;
+        private Missile threat;
+        private float lastThreatTime = -999f;
+        private Vector3 notchDir;
+        private bool evading;
+        private string seeker;
+        private bool cmOn;
+        private float cmTimer;
+        private byte? cmIndex;
+        private bool cmLogged;
+        private const float EvadeHoldSeconds = 4f;   // keep notching this long after the warning ends
 
         private GlobalPosition center;
         private float radius;
         private float holdAlt;
+        private float holdAgl;        // height above ground to keep (terrain-following)
+        private float minSafeSpeed;
+        private bool recovering;
         private float targetSpeed;
         private bool hover;
         private Vector3 heading;
@@ -802,8 +823,9 @@ namespace DroneControl
             stateDisplayName = "Drone ops orbit";
         }
 
-        public void Configure(float orbitRadius, float minAltitudeAgl, float bankAngle)
+        public void Configure(float orbitRadius, float minAltitudeAgl, float bankAngle, bool evade)
         {
+            evadeMissiles = evade;
             configRadius = Mathf.Max(500f, orbitRadius);
             minAgl = Mathf.Max(50f, minAltitudeAgl);
             bankDeg = Mathf.Clamp(bankAngle, 10f, 45f);
@@ -827,45 +849,53 @@ namespace DroneControl
             center = pos;
             holdAlt = pos.y;
             if (aircraft.radarAlt < minAgl) holdAlt += (minAgl - aircraft.radarAlt);
+            // follow the terrain at the height above ground you swapped at (at least the minimum)
+            holdAgl = Mathf.Clamp(aircraft.radarAlt, minAgl, 2500f);
+            recovering = false;
 
             hover = p.pilotType == Pilot.PilotType.Helo;
+            threat = null;
+            lastThreatTime = -999f;
+            evading = false;
+            seeker = null;
+            cmOn = false;
+            cmTimer = 0f;
+            cmIndex = null;
+            cmLogged = false;
 
-            // ---- safe speed: never slower than well above stall / approach speed ----
-            float stall = 0f, approach = 0f, takeoff = 0f, maxSpeed = 0f, gameTurnRadius = 0f;
+            // ---- safe speed ----
+            // Only AircraftParameters.takeoffSpeed is used: the game's own AI compares it against the
+            // aircraft's velocity in m/s. (AircraftInfo.stallSpeed is display-only and NOT in m/s,
+            // which is what produced the giant 34 km orbit in 1.0.4.)
+            float takeoff = 0f;
             try
             {
-                AircraftDefinition def = aircraft.definition;
-                if (def != null && def.aircraftInfo != null)
-                {
-                    stall = def.aircraftInfo.stallSpeed;
-                    maxSpeed = def.aircraftInfo.maxSpeed;
-                }
                 AircraftParameters ap = aircraft.GetAircraftParameters();
-                if (ap != null)
-                {
-                    approach = ap.approachSpeed;
-                    takeoff = ap.takeoffSpeed;
-                    gameTurnRadius = ap.turningRadius;
-                    if (maxSpeed <= 0f) maxSpeed = ap.maxSpeed;
-                }
+                if (ap != null) takeoff = ap.takeoffSpeed;
             }
             catch (Exception) { }
+            if (takeoff < 0f || takeoff > 150f) takeoff = 0f; // ignore anything implausible
 
-            float minSafe = Mathf.Max(stall * 1.5f, Mathf.Max(approach * 1.3f, takeoff * 1.4f));
-            if (minSafe < 60f) minSafe = 60f;
-            targetSpeed = Mathf.Max(aircraft.speed, minSafe);
-            if (maxSpeed > 0f) targetSpeed = Mathf.Min(targetSpeed, Mathf.Max(minSafe, maxSpeed * 0.75f));
+            float minSafe = Mathf.Max(60f, takeoff * 1.3f);
+            float current = aircraft.speed;
+            if (current > 400f) current = 400f;
+            targetSpeed = Mathf.Max(current, minSafe);
+            minSafeSpeed = minSafe;
 
-            // ---- circle size: big enough for a gentle bank at that speed ----
+            // ---- circle size: configured size, widened for a gentle bank, but never huge ----
+            float maxRadius = Mathf.Max(configRadius, MaxOrbitRadius);
             float bankRad = bankDeg * Mathf.Deg2Rad;
-            float physicsRadius = targetSpeed * targetSpeed / (G * Mathf.Tan(bankRad));
-            radius = Mathf.Max(configRadius, physicsRadius * 1.2f);
-            if (gameTurnRadius > 0f) radius = Mathf.Max(radius, gameTurnRadius * 2f);
+            float physicsRadius = targetSpeed * targetSpeed / (G * Mathf.Tan(bankRad)) * 1.2f;
+            radius = Mathf.Clamp(physicsRadius, configRadius, maxRadius);
+
+            // if the speed is too high for the capped circle at the configured bank, allow a bit more bank
+            float neededBank = Mathf.Atan(targetSpeed * targetSpeed * 1.2f / (G * radius)) * Mathf.Rad2Deg;
+            bankAllowed = Mathf.Clamp(Mathf.Max(bankDeg, neededBank) + 10f, 20f, 50f);
 
             if (DroneControlPlugin.Log != null)
                 DroneControlPlugin.Log.LogInfo(string.Format(
-                    "Carrier orbit: radius {0:0} m, speed {1:0} m/s (min safe {2:0}), bank {3:0} deg, altitude {4:0} m",
-                    radius, targetSpeed, minSafe, bankDeg, holdAlt));
+                    "Carrier orbit: radius {0:0} m, speed {1:0} m/s (current {2:0}, min safe {3:0}), bank limit {4:0} deg, {5:0} m above ground (terrain following)",
+                    radius, targetSpeed, aircraft.speed, minSafe, bankAllowed, holdAgl));
         }
 
         public override void UpdateState(Pilot p)
@@ -878,14 +908,69 @@ namespace DroneControl
             Autopilot ap = aircraft.autopilot;
             if (ap == null) return;
 
-            if (hover)
+            bool defending = evadeMissiles && UpdateMissileDefence();
+
+            if (hover && !defending)
             {
                 ap.Hover(new GlobalPosition(center.x, holdAlt, center.z), -100f, heading);
                 return;
             }
 
-            // ---- circle guidance (clockwise / right-hand orbit) ----
             GlobalPosition pos = GlobalPositionExtensions.GlobalPosition(aircraft);
+            float groundY = pos.y - aircraft.radarAlt;
+            float vs = 0f;
+            try { if (aircraft.rb != null) vs = aircraft.rb.linearVelocity.y; } catch (Exception) { }
+
+            // ---- ground avoidance: overrides everything else ----
+            // too low, or low and sinking fast -> wings level, full power, climb
+            float lowLimit = Mathf.Max(120f, minAgl * 0.5f);
+            bool danger = aircraft.radarAlt < lowLimit ||
+                          (aircraft.radarAlt < minAgl && vs < -15f) ||
+                          (vs < 0f && aircraft.radarAlt + vs * 6f < 60f);     // ground within ~6 s
+            if (danger && !recovering)
+            {
+                recovering = true;
+                if (DroneControlPlugin.Instance != null) DroneControlPlugin.Instance.Toast("Carrier: PULL UP - terrain");
+                if (DroneControlPlugin.Log != null)
+                    DroneControlPlugin.Log.LogInfo(string.Format("Carrier ground avoidance: {0:0} m above ground, sinking {1:0} m/s", aircraft.radarAlt, -vs));
+            }
+            else if (recovering && aircraft.radarAlt > minAgl && vs > -2f)
+            {
+                recovering = false;
+            }
+            if (recovering)
+            {
+                Vector3 f = aircraft.transform.forward;
+                f.y = 0f;
+                if (f.sqrMagnitude < 0.01f) f = heading;
+                f.Normalize();
+                GlobalPosition climb = new GlobalPosition(pos.x + f.x * 2500f, groundY + holdAgl + 300f, pos.z + f.z * 2500f);
+                ap.AutoAim(climb, false, false, false, 1f, 15f, true, holdAgl, Vector3.zero);
+                if (controlInputs != null)
+                {
+                    controlInputs.throttle = 1f;
+                    controlInputs.brake = 0f;
+                }
+                return;
+            }
+
+            if (defending)
+            {
+                // ---- notch: fly side-on to the missile at full power, still following terrain ----
+                float notchBank = aircraft.speed < minSafeSpeed * 1.15f ? 40f : 55f;
+                GlobalPosition nd = new GlobalPosition(pos.x + notchDir.x * 3000f, groundY + holdAgl, pos.z + notchDir.z * 3000f);
+                ap.AutoAim(nd, false, false, false, 1f, notchBank, true, holdAgl, Vector3.zero);
+                if (controlInputs != null)
+                {
+                    controlInputs.throttle = 1f;
+                    controlInputs.brake = 0f;
+                }
+                return;
+            }
+
+            // ---- circle guidance (clockwise / right-hand orbit) ----
+            // After a notch the carrier is usually off the circle; this same guidance steers it
+            // back onto the ORIGINAL circle around the swap point (up to 60 degrees inbound).
             Vector3 offset = new Vector3(pos.x - center.x, 0f, pos.z - center.z);
             float dist = offset.magnitude;
             Vector3 radial;
@@ -905,9 +990,10 @@ namespace DroneControl
             Vector3 dir = (tangent - radial * err).normalized;
 
             float lookahead = Mathf.Max(1500f, radius * 0.5f);
-            GlobalPosition dest = new GlobalPosition(pos.x + dir.x * lookahead, holdAlt, pos.z + dir.z * lookahead);
+            GlobalPosition dest = new GlobalPosition(pos.x + dir.x * lookahead, groundY + holdAgl, pos.z + dir.z * lookahead);
 
-            ap.AutoAim(dest, false, false, false, 0.6f, bankDeg + 10f, false, 0f, Vector3.zero);
+            // terrain following (same mode the game's AI transports use) at holdAgl above ground
+            ap.AutoAim(dest, false, false, false, 0.6f, bankAllowed, true, holdAgl, Vector3.zero);
 
             // ---- speed hold ----
             if (controlInputs != null)
@@ -920,8 +1006,130 @@ namespace DroneControl
             }
         }
 
+        // Returns true while the carrier should be notching.
+        private bool UpdateMissileDefence()
+        {
+            float now = Time.time;
+            Missile m = null;
+            MissileWarning mw = null;
+            try { mw = aircraft.GetMissileWarningSystem(); } catch (Exception) { }
+            bool warning = mw != null && mw.TryGetNearestIncoming(out m) && m != null && !m.disabled;
+
+            if (warning)
+            {
+                if (m != threat)
+                {
+                    threat = m;
+                    seeker = null;
+                    try
+                    {
+                        CountermeasureManager cmm = aircraft.countermeasureManager;
+                        // selects flares / chaff / jammer for this seeker - and also switches countermeasures OFF
+                        if (cmm != null) seeker = cmm.ChooseCountermeasure(m);
+                        cmIndex = (cmm != null && !string.IsNullOrEmpty(seeker)) ? cmm.activeIndex : (byte?)null;
+                        cmOn = false;      // the game just turned the trigger off
+                        cmLogged = false;
+                    }
+                    catch (Exception) { seeker = null; }
+                    if (!evading && DroneControlPlugin.Instance != null)
+                        DroneControlPlugin.Instance.Toast("Carrier: missile inbound - notching" +
+                            (string.IsNullOrEmpty(seeker) ? "" : " (" + seeker + ")"));
+                    if (DroneControlPlugin.Log != null)
+                        DroneControlPlugin.Log.LogInfo("Carrier evading missile, seeker=" + (seeker ?? "?"));
+                }
+                lastThreatTime = now;
+
+                // side-on to the missile, choosing the side closest to where we're already going
+                Vector3 los = m.transform.position - aircraft.transform.position;
+                los.y = 0f;
+                if (los.sqrMagnitude > 1f)
+                {
+                    Vector3 perp = new Vector3(los.z, 0f, -los.x).normalized;
+                    Vector3 vel = aircraft.transform.forward;
+                    try { if (aircraft.rb != null) vel = aircraft.rb.linearVelocity; } catch (Exception) { }
+                    vel.y = 0f;
+                    if (Vector3.Dot(perp, vel) < 0f) perp = -perp;
+                    notchDir = perp;
+                }
+            }
+
+            evading = (now - lastThreatTime) < EvadeHoldSeconds;
+            UpdateCountermeasures(warning, now);
+
+            if (!evading && threat != null)
+            {
+                threat = null;
+                if (DroneControlPlugin.Instance != null)
+                    DroneControlPlugin.Instance.Toast("Carrier: threat clear - back to orbit");
+                if (DroneControlPlugin.Log != null) DroneControlPlugin.Log.LogInfo("Carrier threat clear, resuming orbit.");
+            }
+            return evading && notchDir.sqrMagnitude > 0.5f;
+        }
+
+        // Flares are fired in short bursts; chaff / jammer stays on while the missile is tracking.
+        private void UpdateCountermeasures(bool warning, float now)
+        {
+            if (aircraft.countermeasureManager == null || string.IsNullOrEmpty(seeker) || !cmIndex.HasValue || !warning)
+            {
+                SetCountermeasures(false);
+                return;
+            }
+            bool wantOn;
+            if (seeker == "IR")
+            {
+                cmTimer += Time.fixedDeltaTime;
+                if (cmTimer > 1.2f) cmTimer = 0f;
+                wantOn = cmTimer < 0.35f;
+            }
+            else
+            {
+                wantOn = true;   // radar missile: keep the jammer / chaff running
+            }
+            SetCountermeasures(wantOn);
+        }
+
+        // Checks the aircraft's real trigger state every tick (like the game's AI does) instead of
+        // trusting a cached flag, and keeps the chosen station selected.
+        private void SetCountermeasures(bool on)
+        {
+            if (aircraft == null) return;
+            try
+            {
+                CountermeasureManager cmm = aircraft.countermeasureManager;
+                bool triggerOn = aircraft.countermeasureTrigger;
+                bool stationOk = cmm == null || !cmIndex.HasValue ||
+                                 (cmm.activeIndex.HasValue && cmm.activeIndex.Value == cmIndex.Value);
+                if (on)
+                {
+                    if (!triggerOn || !stationOk)
+                    {
+                        aircraft.Countermeasures(true, cmIndex);
+                        if (!cmLogged && DroneControlPlugin.Log != null)
+                        {
+                            cmLogged = true;
+                            DroneControlPlugin.Log.LogInfo("Carrier countermeasures ON: " + seeker + " -> station " +
+                                (cmIndex.HasValue ? cmIndex.Value.ToString() : "?"));
+                        }
+                    }
+                }
+                else if (triggerOn && cmOn)
+                {
+                    // only release a trigger we pressed ourselves
+                    aircraft.Countermeasures(false, cmm != null ? cmm.activeIndex : (byte?)null);
+                }
+                cmOn = on;
+            }
+            catch (Exception e)
+            {
+                if (DroneControlPlugin.Log != null) DroneControlPlugin.Log.LogWarning("Countermeasures: " + e.Message);
+            }
+        }
+
         public override void LeaveState()
         {
+            if (cmOn) SetCountermeasures(false);
+            threat = null;
+            evading = false;
         }
     }
 }
